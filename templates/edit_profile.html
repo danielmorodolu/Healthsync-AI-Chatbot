@@ -29,7 +29,6 @@
             <div class="health-data-form">
                 <h2>Edit Profile</h2>
                 <form id="editProfileForm" method="POST" action="/edit_profile">
-                    <input type="hidden" name="user_id" value="{{ user_id }}">
                     <label for="age">Age:</label>
                     <select name="age" id="ageSelect" required onchange="checkAge()">
                         <option value="" disabled>Select Age</option>
@@ -40,13 +39,13 @@
                     <div id="ageError" class="error-message" style="display: none;">
                         This application is for users aged 18 and above. Please consult a pediatrician for children.
                     </div>
-                    <label for="sex">Gender:</label>
-                    <select name="sex" required>
-                        <option value="" disabled>Select Gender</option>
+                    <label for="sex">Sex:</label>
+                    <select name="sex" id="sex" required>
+                        <option value="" disabled>Select sex</option>
                         <option value="male" {% if sex == 'male' %}selected{% endif %}>Male</option>
                         <option value="female" {% if sex == 'female' %}selected{% endif %}>Female</option>
-                        <option value="other" {% if sex == 'other' %}selected{% endif %}>Other</option>
                     </select>
+                    <p class="disclaimer">The symptom checker's medical model needs biological sex (male or female) to work out which conditions are likely.</p>
                     <button type="submit">Save Changes</button>
                 </form>
                 <a href="/chat">Back to Chat</a>
@@ -78,9 +77,9 @@
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(data)
-            }).then(response => response.json()).then(data => {
+            }).then(response => response.json().then(data => ({ ok: response.ok, data }))).then(({ ok, data }) => {
                 alert(data.message);
-                window.location.href = '/chat';
+                if (ok) window.location.href = '/chat';
             }).catch(error => {
                 console.error('Error:', error);
                 alert('Failed to update profile. Please try again.');

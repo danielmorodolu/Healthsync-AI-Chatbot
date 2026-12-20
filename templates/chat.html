@@ -31,17 +31,13 @@
             </div>
         </div>
         <div class="chat-messages" id="chatMessages">
-            {% for message in messages %}
-                <div class="message {{ 'bot-message' if message.sender == 'bot' else 'user-message' }}">
-                    {{ message.text | safe }}
-                    <span class="timestamp">{{ message.timestamp }}</span>
-                </div>
-            {% endfor %}
+
         </div>
         <div class="chat-input">
             <div class="profile-info">
-                Age: {{ age }} | Gender: {{ sex }} <a href="{{ url_for('edit_profile_get') }}">Edit</a>
+                Age: {{ age }} | Sex: {{ sex }} <a href="{{ url_for('edit_profile_get') }}">Edit</a>
             </div>
+            <div class="disclaimer">{{ disclaimer }} In an emergency, call 999.</div>
             <form id="chat-form">
                 <input type="text" name="input" placeholder="Type your message or symptom..." required>
                 <button type="submit">Send</button>
@@ -56,254 +52,144 @@
     </div>
 
     <script>
+        const CHAT_URL = '/chat';
+        const FINAL_MESSAGE = {{ final_message | tojson }};
+        let profile = { age: {{ age | tojson }}, sex: {{ sex | tojson }} };
+        const chatMessages = document.getElementById('chatMessages');
+
         function toggleNav() {
             const navDropdown = document.getElementById('navDropdown');
             navDropdown.style.display = navDropdown.style.display === 'block' ? 'none' : 'block';
         }
 
-        function resetSession() {
-            fetch('/reset', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ user_id: '{{ user_id }}' })
-            })
-            .then(response => response.json())
-            .then(data => {
-                const chatMessages = document.getElementById('chatMessages');
-                chatMessages.innerHTML = '';
-                const messageDiv = document.createElement('div');
-                messageDiv.className = 'message bot-message';
-                messageDiv.innerHTML = `${data.message}<span class="timestamp">${new Date().toLocaleTimeString()}</span>`;
-                chatMessages.appendChild(messageDiv);
-                chatMessages.scrollTop = chatMessages.scrollHeight;
-            })
-            .catch(error => console.error('Error resetting session:', error));
+        // Escape everything first, then allow **bold** from the bot's own formatting.
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text == null ? '' : String(text);
+            return div.innerHTML;
         }
 
-        document.getElementById('chat-form').addEventListener('submit', function(e) {
-            e.preventDefault();
-            const input = this.querySelector('input[name="input"]').value;
-            const userId = '{{ user_id }}';
-            const age = {{ age }};
-            const sex = '{{ sex }}';
+        function formatBotText(text) {
+            return escapeHtml(text).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+        }
 
-            const chatMessages = document.getElementById('chatMessages');
-            const userMessageDiv = document.createElement('div');
-            userMessageDiv.className = 'message user-message';
-            userMessageDiv.innerHTML = `${input}<span class="timestamp">${new Date().toLocaleTimeString()}</span>`;
-            chatMessages.appendChild(userMessageDiv);
+        function addMessage(text, sender, extraClass) {
+            const div = document.createElement('div');
+            div.className = `message ${sender === 'user' ? 'user-message' : 'bot-message'} ${extraClass || ''}`.trim();
+            const body = document.createElement('span');
+            if (sender === 'user') {
+                body.textContent = text;
+            } else {
+                body.innerHTML = formatBotText(text);
+            }
+            const time = document.createElement('span');
+            time.className = 'timestamp';
+            time.textContent = new Date().toLocaleTimeString();
+            div.append(body, time);
+            chatMessages.appendChild(div);
             chatMessages.scrollTop = chatMessages.scrollHeight;
+            return div;
+        }
 
-            fetch('/chat', {
+        function sendToBot(payload) {
+            return fetch(CHAT_URL, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({ input, user_id: userId, age, sex })
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ age: profile.age, sex: profile.sex, ...payload })
             })
             .then(response => response.json())
-            .then(data => {
-                console.log('Chat response:', data); // Debug: Log the response data
+            .then(handleReply)
+            .catch(() => addMessage('Something went wrong. Please try again.', 'bot', 'error'));
+        }
 
-                const botMessageDiv = document.createElement('div');
-                botMessageDiv.className = 'message bot-message';
-                botMessageDiv.innerHTML = `${data.message}<span class="timestamp">${new Date().toLocaleTimeString()}</span>`;
-                chatMessages.appendChild(botMessageDiv);
-
-                if (data.follow_up && typeof data.follow_up === 'object') {
-                    console.log('Rendering follow-up:', data.follow_up); // Debug: Log follow-up data
-                    const followUpDiv = document.createElement('div');
-                    followUpDiv.className = 'follow-up';
-                    try {
-                        if (!data.follow_up.text || !data.follow_up.options || !data.follow_up.ui_hint) {
-                            throw new Error('Invalid follow_up data: missing text, options, or ui_hint');
-                        }
-                        let formHtml = `<p>${data.follow_up.text}</p>`;
-                        if (data.follow_up.ui_hint === "dropdown") {
-                            formHtml += `
-                                <select name="answer" ${data.follow_up.type === "group_multiple" ? 'multiple' : ''}>
-                                    ${data.follow_up.options.map(option => `<option value="${option}">${option}</option>`).join('')}
-                                </select>
-                            `;
-                        } else if (data.follow_up.ui_hint === "checkboxes") {
-                            formHtml += `
-                                ${data.follow_up.options.map(option => `
-                                    <label><input type="checkbox" name="answer" value="${option}"> ${option}</label><br>
-                                `).join('')}
-                            `;
-                        } else {
-                            formHtml += `<input type="text" name="free_text" placeholder="Type your answer...">`;
-                        }
-                        formHtml += `<button class="follow-up-submit">Submit</button>`;
-                        followUpDiv.innerHTML = formHtml;
-
-                        const submitButton = followUpDiv.querySelector('.follow-up-submit');
-                        if (!submitButton) {
-                            throw new Error('Follow-up submit button not found in DOM');
-                        }
-                        submitButton.addEventListener('click', function() {
-                            const answer = data.follow_up.ui_hint === "dropdown" ? 
-                                followUpDiv.querySelector('select').value : 
-                                data.follow_up.ui_hint === "checkboxes" ? 
-                                    Array.from(followUpDiv.querySelectorAll('input[name="answer"]:checked')).map(input => input.value) : 
-                                    followUpDiv.querySelector('input[name="free_text"]').value;
-
-                            console.log('Submitting follow-up answer:', answer); // Debug: Log the answer being submitted
-
-                            fetch('/chat', {
-                                method: 'POST',
-                                headers: {
-                                    'Content-Type': 'application/json',
-                                },
-                                body: JSON.stringify({
-                                    user_id: userId,
-                                    age: age,
-                                    sex: sex,
-                                    [data.follow_up.ui_hint === "text" ? 'free_text' : 'answer']: answer
-                                })
-                            })
-                            .then(response => response.json())
-                            .then(data => {
-                                console.log('Follow-up response:', data); // Debug: Log the follow-up response
-                                followUpDiv.remove();
-                                const botMessageDiv = document.createElement('div');
-                                botMessageDiv.className = 'message bot-message';
-                                botMessageDiv.innerHTML = `${data.message}<span class="timestamp">${new Date().toLocaleTimeString()}</span>`;
-                                chatMessages.appendChild(botMessageDiv);
-                                chatMessages.scrollTop = chatMessages.scrollHeight;
-
-                                // Recursively handle nested follow-up questions
-                                if (data.follow_up && typeof data.follow_up === 'object') {
-                                    setTimeout(() => renderFollowUp(data.follow_up), 0);
-                                } else if (data.follow_up === "This is my final assessment based on your symptoms.") {
-                                    const finalDiv = document.createElement('div');
-                                    finalDiv.className = 'follow-up final';
-                                    finalDiv.textContent = data.follow_up;
-                                    chatMessages.appendChild(finalDiv);
-                                    chatMessages.scrollTop = chatMessages.scrollHeight;
-                                }
-                            })
-                            .catch(error => console.error('Error submitting follow-up:', error));
-                        });
-                        chatMessages.appendChild(followUpDiv);
-                        chatMessages.scrollTop = chatMessages.scrollHeight;
-                    } catch (error) {
-                        console.error('Error rendering follow-up form:', error);
-                        const errorDiv = document.createElement('div');
-                        errorDiv.className = 'message bot-message';
-                        errorDiv.innerHTML = `Error rendering follow-up question: ${error.message}. Please try again.<span class="timestamp">${new Date().toLocaleTimeString()}</span>`;
-                        chatMessages.appendChild(errorDiv);
-                        chatMessages.scrollTop = chatMessages.scrollHeight;
-                    }
-                } else if (data.follow_up === "This is my final assessment based on your symptoms.") {
-                    const followUpDiv = document.createElement('div');
-                    followUpDiv.className = 'follow-up final';
-                    followUpDiv.textContent = data.follow_up;
-                    chatMessages.appendChild(followUpDiv);
-                    chatMessages.scrollTop = chatMessages.scrollHeight;
-                }
-
-                chatMessages.scrollTop = chatMessages.scrollHeight;
-                this.reset();
-            })
-            .catch(error => {
-                console.error('Error in chat request:', error);
-                const errorDiv = document.createElement('div');
-                errorDiv.className = 'message bot-message';
-                errorDiv.innerHTML = `Error: ${error.message}. Please try again.<span class="timestamp">${new Date().toLocaleTimeString()}</span>`;
-                chatMessages.appendChild(errorDiv);
-                chatMessages.scrollTop = chatMessages.scrollHeight;
-            });
-        });
-
-        // Function to render follow-up questions recursively
-        function renderFollowUp(followUpData) {
-            console.log('Rendering follow-up (recursive):', followUpData); // Debug: Log follow-up data
-            const chatMessages = document.getElementById('chatMessages');
-            const followUpDiv = document.createElement('div');
-            followUpDiv.className = 'follow-up';
-            try {
-                if (!followUpData.text || !followUpData.options || !followUpData.ui_hint) {
-                    throw new Error('Invalid follow_up data: missing text, options, or ui_hint');
-                }
-                let formHtml = `<p>${followUpData.text}</p>`;
-                if (followUpData.ui_hint === "dropdown") {
-                    formHtml += `
-                        <select name="answer" ${followUpData.type === "group_multiple" ? 'multiple' : ''}>
-                            ${followUpData.options.map(option => `<option value="${option}">${option}</option>`).join('')}
-                        </select>
-                    `;
-                } else if (followUpData.ui_hint === "checkboxes") {
-                    formHtml += `
-                        ${followUpData.options.map(option => `
-                            <label><input type="checkbox" name="answer" value="${option}"> ${option}</label><br>
-                        `).join('')}
-                    `;
-                } else {
-                    formHtml += `<input type="text" name="free_text" placeholder="Type your answer...">`;
-                }
-                formHtml += `<button class="follow-up-submit">Submit</button>`;
-                followUpDiv.innerHTML = formHtml;
-
-                const submitButton = followUpDiv.querySelector('.follow-up-submit');
-                if (!submitButton) {
-                    throw new Error('Follow-up submit button not found in DOM');
-                }
-                submitButton.addEventListener('click', function() {
-                    const answer = followUpData.ui_hint === "dropdown" ? 
-                        followUpDiv.querySelector('select').value : 
-                        followUpData.ui_hint === "checkboxes" ? 
-                            Array.from(followUpDiv.querySelectorAll('input[name="answer"]:checked')).map(input => input.value) : 
-                            followUpDiv.querySelector('input[name="free_text"]').value;
-
-                    console.log('Submitting follow-up answer (recursive):', answer); // Debug: Log the answer being submitted
-
-                    fetch('/chat', {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                        },
-                        body: JSON.stringify({
-                            user_id: '{{ user_id }}',
-                            age: {{ age }},
-                            sex: '{{ sex }}',
-                            [followUpData.ui_hint === "text" ? 'free_text' : 'answer']: answer
-                        })
-                    })
-                    .then(response => response.json())
-                    .then(data => {
-                        console.log('Follow-up response (recursive):', data); // Debug: Log the follow-up response
-                        followUpDiv.remove();
-                        const botMessageDiv = document.createElement('div');
-                        botMessageDiv.className = 'message bot-message';
-                        botMessageDiv.innerHTML = `${data.message}<span class="timestamp">${new Date().toLocaleTimeString()}</span>`;
-                        chatMessages.appendChild(botMessageDiv);
-                        chatMessages.scrollTop = chatMessages.scrollHeight;
-
-                        if (data.follow_up && typeof data.follow_up === 'object') {
-                            setTimeout(() => renderFollowUp(data.follow_up), 0);
-                        } else if (data.follow_up === "This is my final assessment based on your symptoms.") {
-                            const finalDiv = document.createElement('div');
-                            finalDiv.className = 'follow-up final';
-                            finalDiv.textContent = data.follow_up;
-                            chatMessages.appendChild(finalDiv);
-                            chatMessages.scrollTop = chatMessages.scrollHeight;
-                        }
-                    })
-                    .catch(error => console.error('Error submitting follow-up (recursive):', error));
-                });
-                chatMessages.appendChild(followUpDiv);
-                chatMessages.scrollTop = chatMessages.scrollHeight;
-            } catch (error) {
-                console.error('Error rendering follow-up form (recursive):', error);
-                const errorDiv = document.createElement('div');
-                errorDiv.className = 'message bot-message';
-                errorDiv.innerHTML = `Error rendering follow-up question: ${error.message}. Please try again.<span class="timestamp">${new Date().toLocaleTimeString()}</span>`;
-                chatMessages.appendChild(errorDiv);
+        function handleReply(data) {
+            if (data.message) {
+                addMessage(data.message, 'bot', data.is_emergency ? 'emergency' : '');
+            }
+            if (data.follow_up && typeof data.follow_up === 'object') {
+                renderFollowUp(data.follow_up);
+            } else if (data.follow_up === FINAL_MESSAGE) {
+                const finalDiv = document.createElement('div');
+                finalDiv.className = 'follow-up final';
+                finalDiv.textContent = data.follow_up;
+                chatMessages.appendChild(finalDiv);
                 chatMessages.scrollTop = chatMessages.scrollHeight;
             }
+        }
+
+        function renderFollowUp(followUp) {
+            const followUpDiv = document.createElement('div');
+            followUpDiv.className = 'follow-up';
+
+            const question = document.createElement('p');
+            question.textContent = followUp.text;
+            followUpDiv.appendChild(question);
+
+            let getAnswer;
+            if (followUp.ui_hint === 'dropdown') {
+                const select = document.createElement('select');
+                select.name = 'answer';
+                followUp.options.forEach(option => select.add(new Option(option, option)));
+                followUpDiv.appendChild(select);
+                getAnswer = () => ({ answer: select.value });
+            } else if (followUp.ui_hint === 'checkboxes') {
+                const boxes = followUp.options.map(option => {
+                    const label = document.createElement('label');
+                    const box = document.createElement('input');
+                    box.type = 'checkbox';
+                    box.value = option;
+                    label.append(box, ' ' + option);
+                    followUpDiv.append(label, document.createElement('br'));
+                    return box;
+                });
+                // An empty list is a valid answer here: "none of these".
+                getAnswer = () => ({ answer: boxes.filter(b => b.checked).map(b => b.value) });
+            } else {
+                const input = document.createElement('input');
+                input.type = 'text';
+                input.name = 'free_text';
+                input.placeholder = 'Type your answer...';
+                followUpDiv.appendChild(input);
+                getAnswer = () => ({ free_text: input.value });
+            }
+
+            const submit = document.createElement('button');
+            submit.type = 'button';
+            submit.className = 'follow-up-submit';
+            submit.textContent = followUp.ui_hint === 'checkboxes' ? 'Submit (leave all unticked for none)' : 'Submit';
+            submit.addEventListener('click', () => {
+                const payload = getAnswer();
+                const shown = payload.free_text ?? (Array.isArray(payload.answer)
+                    ? (payload.answer.length ? payload.answer.join(', ') : 'None of these')
+                    : payload.answer);
+                if (payload.free_text !== undefined && !payload.free_text.trim()) return;
+                followUpDiv.remove();
+                addMessage(shown, 'user');
+                sendToBot(payload);
+            });
+            followUpDiv.appendChild(submit);
+            chatMessages.appendChild(followUpDiv);
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+        }
+
+        document.getElementById('chat-form').addEventListener('submit', function (e) {
+            e.preventDefault();
+            const field = this.querySelector('input[name="input"]');
+            const input = field.value.trim();
+            if (!input) return;
+            addMessage(input, 'user');
+            field.value = '';
+            sendToBot({ input });
+        });
+
+        function resetSession() {
+            fetch('/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' })
+                .then(response => response.json())
+                .then(data => {
+                    chatMessages.innerHTML = '';
+                    addMessage(data.message, 'bot');
+                })
+                .catch(() => addMessage('Could not start a new diagnosis. Please try again.', 'bot', 'error'));
         }
     </script>
 </body>

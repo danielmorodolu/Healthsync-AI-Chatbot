@@ -26,16 +26,9 @@
         <div class="chat-messages">
             <div class="profile-settings">
                 <h2>Your Profile</h2>
-                <p><strong>Email:</strong> {{ user_info.email if user_info else 'N/A' }}</p>
+                {% if user_info.name %}<p><strong>Name:</strong> {{ user_info.name }}</p>{% endif %}
+                <p><strong>Email:</strong> {{ user_info.email or 'Not available' }}</p>
                 <p><strong>Login Type:</strong> {{ 'Fitbit' if 'fitbit_user' in session else 'Auth0' }}</p>
-                {% if 'auth0_user' in session %}
-                    <h3>Change Password</h3>
-                    <form id="changePasswordForm" onsubmit="changePassword(event)">
-                        <label for="newPassword">New Password:</label>
-                        <input type="password" id="newPassword" name="newPassword" required>
-                        <button type="submit">Update Password</button>
-                    </form>
-                {% endif %}
             </div>
         </div>
     </div>
@@ -43,12 +36,6 @@
         function toggleNavMenu() {
             const dropdown = document.getElementById('navDropdown');
             dropdown.style.display = dropdown.style.display === 'block' ? 'none' : 'block';
-        }
-
-        function changePassword(event) {
-            event.preventDefault();
-            const newPassword = document.getElementById('newPassword').value;
-            alert('Password change functionality is not implemented in this demo. Please integrate with Auth0 Management API to update the password.');
         }
     </script>
 </body>

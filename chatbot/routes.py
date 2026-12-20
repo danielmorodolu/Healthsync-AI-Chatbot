@@ -1,343 +1,270 @@
 import logging
-from flask import request, jsonify, render_template, session, redirect, url_for
-from openai import OpenAI
 import time
-import json
-from decouple import config
-import httpx
-from fuzzywuzzy import process
-from chatbot.session_manager import SessionManager
-from chatbot.infermedica import InfermedicaClient
-from chatbot.nlp import NLPProcessor
-from fitbit.fitbit import FitbitClient
-from utils.helpers import load_cached_symptoms
+
+from flask import jsonify, render_template, request, session
+from rapidfuzz import fuzz, process
+
 from chatbot.config import ChatConfig
+from chatbot.nlp import CHOICES
+from fitbit.fitbit import empty_basic_data
+from utils.helpers import current_user_id, login_required
 
 logger = logging.getLogger(__name__)
 
-# Initialize OpenAI client with a custom HTTP client
-http_client = httpx.Client()
-client = OpenAI(api_key=config("OPENAI_API_KEY"), http_client=http_client)
+EVIDENCE = ChatConfig.EVIDENCE_IDS
+
+
+def add_evidence(user_session, symptom_id, choice_id="present", source=None):
+    """Adds evidence unless that symptom is already recorded (Infermedica rejects duplicates)."""
+    if any(e["id"] == symptom_id for e in user_session["evidence"]):
+        return
+    item = {"id": symptom_id, "choice_id": choice_id}
+    if source:
+        item["source"] = source
+    user_session["evidence"].append(item)
+
+
+def readings_to_evidence(manual_health_data):
+    """Turns the user's own temperature and blood pressure readings into Infermedica evidence."""
+    evidence = []
+    temperature = manual_health_data.get("temperature")
+    if temperature is not None and temperature >= 38.0:
+        evidence.append(EVIDENCE["fever"])
+        evidence.append(EVIDENCE["fever_over_40"] if temperature > 40.0 else EVIDENCE["fever_38_to_40"])
+
+    bp = manual_health_data.get("blood_pressure")
+    if bp:
+        systolic, diastolic = bp["systolic"], bp["diastolic"]
+        if systolic >= 180:
+            evidence.append(EVIDENCE["bp_over_180"])
+        elif systolic >= 140:
+            evidence.append(EVIDENCE["bp_140_to_179"])
+        elif diastolic >= 90:
+            evidence.append(EVIDENCE["bp_elevated"])
+        else:
+            evidence.append(EVIDENCE["bp_normal"])
+    return evidence
+
+
+def parse_age_and_sex(data, user_session):
+    """Validates age and sex from the request, falling back to the saved profile."""
+    try:
+        age = int(data.get("age", user_session.get("age")))
+    except (TypeError, ValueError):
+        raise ValueError("Please enter your age as a number.")
+    sex = str(data.get("sex", user_session.get("sex"))).lower()
+    if age < ChatConfig.MIN_AGE:
+        raise ValueError("HealthSync is for adults aged 18 and over. For a child, please contact your GP or NHS 111.")
+    if age > ChatConfig.MAX_AGE:
+        raise ValueError("Please check your age.")
+    if sex not in ChatConfig.SEXES:
+        raise ValueError("Please choose male or female in your profile. The symptom checker needs this.")
+    return age, sex
+
+
+def build_follow_up(question):
+    """Turns an Infermedica question into what the chat page needs to render it."""
+    question_type = question["type"]
+    items = question["items"]
+    if question_type == "single":
+        # One observation answered with present / absent / unknown.
+        options = [c.get("label", c["id"]) for c in items[0].get("choices", [])] or ["Yes", "No", "Don't know"]
+        ui_hint = "dropdown"
+    elif question_type == "group_single":
+        options = [item["name"] for item in items]
+        ui_hint = "dropdown"
+    elif question_type == "group_multiple":
+        options = [item["name"] for item in items]
+        ui_hint = "checkboxes"
+    else:
+        options = []
+        ui_hint = "text"
+    return {
+        "text": question["text"],
+        "type": question_type,
+        "options": options,
+        "ui_hint": ui_hint,
+        "is_binary": question_type == "single",
+    }
+
+
+def _match_item(answer, items):
+    names = {item["name"].lower(): item for item in items}
+    if answer.lower() in names:
+        return names[answer.lower()]
+    match = process.extractOne(answer.lower(), names.keys(), scorer=fuzz.ratio, score_cutoff=80)
+    return names[match[0]] if match else None
+
+
+def answer_to_evidence(answer, question):
+    """Converts the user's answer to the last question into evidence. Returns [] if unclear."""
+    items = question["items"]
+    question_type = question["type"]
+    answers = answer if isinstance(answer, list) else [answer]
+    answers = [str(a).strip() for a in answers if str(a).strip()]
+
+    if question_type == "single":
+        if not answers:
+            return []
+        choice_by_label = {c.get("label", "").lower(): c["id"] for c in items[0].get("choices", [])}
+        choice = choice_by_label.get(answers[0].lower()) or CHOICES.get(answers[0].lower())
+        return [{"id": items[0]["id"], "choice_id": choice}] if choice else []
+
+    if question_type == "group_single":
+        item = _match_item(answers[0], items) if answers else None
+        return [{"id": item["id"], "choice_id": "present"}] if item else []
+
+    if question_type == "group_multiple":
+        selected = {item["id"] for a in answers if (item := _match_item(a, items))}
+        # Ticked items are present; everything left unticked is absent.
+        return [{"id": item["id"], "choice_id": "present" if item["id"] in selected else "absent"} for item in items]
+
+    return []
+
 
 class ChatRoutes:
-    def __init__(self, app, session_manager, infermedica_client, nlp_processor, fitbit_client, symptom_map):
-        self.app = app
+    def __init__(self, app, session_manager, infermedica_client, nlp_processor, fitbit_client):
         self.session_manager = session_manager
-        self.infermedica_client = infermedica_client
-        self.nlp_processor = nlp_processor
-        self.fitbit_client = fitbit_client
-        self.symptom_map = symptom_map
+        self.infermedica = infermedica_client
+        self.nlp = nlp_processor
+        self.fitbit = fitbit_client
 
-        # Define routes with unique endpoint names
-        self.app.route('/chat', methods=['GET'], endpoint='chat_get')(self.chat_get)
-        self.app.route('/chat', methods=['POST'], endpoint='chat_post')(self.chat_post)
-        self.app.route('/reset', methods=['POST'])(self.reset)
-        self.app.route('/symptoms', methods=['GET'])(self.get_symptoms)
-        self.app.route('/feedback', methods=['POST'])(self.feedback)
-        self.app.route('/debug/token', methods=['GET'])(self.debug_token)
+        app.add_url_rule("/chat", "chat_get", login_required(self.chat_get), methods=["GET"])
+        app.add_url_rule("/chat", "chat_post", login_required(self.chat_post), methods=["POST"])
+        app.add_url_rule("/reset", "reset", login_required(self.reset), methods=["POST"])
+        app.add_url_rule("/symptoms", "get_symptoms", login_required(self.get_symptoms), methods=["GET"])
+
+    def _smartwatch_data(self):
+        if "fitbit_user" in session and session.get("access_token"):
+            return self.fitbit.get_basic_fitbit_data()
+        return empty_basic_data()
 
     def chat_get(self):
-        if 'auth0_user' not in session and 'fitbit_user' not in session:
-            return redirect(url_for('index'))
-
-        user_id = session.get('user_id', 'default')
-        user_session = self.session_manager.get_session(user_id)
-        smartwatch_data = None
-        if 'fitbit_user' in session and session.get('access_token'):
-            self.fitbit_client.set_access_token(session.get('access_token'))
-            self.fitbit_client.set_refresh_token(session.get('refresh_token'))
-            smartwatch_data = self.fitbit_client.get_basic_fitbit_data()
-            logger.debug(f"Smartwatch Data: {smartwatch_data}")
-        else:
-            # Clear any invalid Fitbit-related session data if the user is not logged in with Fitbit
-            if 'fitbit_user' in session:
-                session.pop('fitbit_user', None)
-            if 'access_token' in session:
-                session.pop('access_token', None)
-            if 'refresh_token' in session:
-                session.pop('refresh_token', None)
-            smartwatch_data = {
-                "sp02": "N/A",
-                "heart_rate": "N/A"
-            }
-
-        # Check if health data exists
-        has_health_data = bool(user_session.get('manual_health_data', {}))
-
+        user_session = self.session_manager.get_session(current_user_id())
         return render_template(
-            'chat.html',
-            user_id=user_id,
-            fitbit_user='fitbit_user' in session,
-            smartwatch_data=smartwatch_data,
-            messages=[],
-            age=user_session.get('age'),
-            sex=user_session.get('sex'),
-            has_health_data=has_health_data
+            "chat.html",
+            fitbit_user="fitbit_user" in session,
+            smartwatch_data=self._smartwatch_data(),
+            age=user_session.get("age"),
+            sex=user_session.get("sex"),
+            has_health_data=bool(user_session.get("manual_health_data")),
+            disclaimer=ChatConfig.DISCLAIMER,
+            final_message=ChatConfig.FINAL_MESSAGE,
         )
 
+    def _reply(self, message, user_input="", status=200, **extra):
+        body = {"message": message, "follow_up": "", "user_input": user_input, "error_message": None}
+        body.update(extra)
+        return jsonify(body), status
+
     def chat_post(self):
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return self._reply("Invalid request.", status=400)
+
+        user_id = current_user_id()
+        user_session = self.session_manager.get_session(user_id)
+        user_input = str(data.get("input") or "").strip()
+        answer = data.get("answer")
+        # An empty list is a real answer to a tick-box question: "none of these".
+        has_answer = isinstance(answer, list) or bool(str(answer or "").strip())
+        free_text = str(data.get("free_text") or "").strip()
+        shown_input = user_input or free_text or (", ".join(answer) if isinstance(answer, list) else str(answer or ""))
+
         try:
-            data = request.get_json()
-            if not data:
-                logger.error("No JSON data received in request")
-                return jsonify({"message": "Invalid request: No JSON data provided.", "follow_up": "", "user_input": ""}), 400
+            age, sex = parse_age_and_sex(data, user_session)
+        except ValueError as e:
+            return self._reply(str(e), shown_input, error_message=str(e))
 
-            user_input = data.get('input', '')
-            user_id = data.get('user_id', 'default')
-            answer = data.get('answer', '')
-            free_text = data.get('free_text', '')
-            age = int(data.get('age', 30))
-            sex = data.get('sex', 'male')
+        if not user_input and not has_answer and not free_text:
+            return self._reply("Please describe your symptoms or answer the question.", shown_input)
 
-            # Debug: Log the received data
-            logger.debug(f"Received POST data: {data}")
+        user_session.update({"age": age, "sex": sex, "last_activity": time.time()})
 
-            # Validate age (backend check)
-            if age < 18:
-                return jsonify({
-                    "message": "This application is for users aged 18 and above.",
-                    "error_message": "This application is for users aged 18 and above. Please consult a pediatrician for children.",
-                    "follow_up": "",
-                    "user_input": user_input
-                })
-
-            if not user_input and not answer and not free_text:
-                return jsonify({"message": "No input, answer, or description provided.", "follow_up": "", "user_input": user_input})
-
-            user_session = self.session_manager.get_session(user_id)
-            user_session["last_activity"] = time.time()
-            user_session["age"] = age
-            user_session["sex"] = sex
-            self.session_manager._save_sessions()  # Save after updating session
-
-            # Step 1: Process Initial Symptoms
+        try:
+            # 1. A new message: either a general question or a fresh set of symptoms.
             if user_input:
-                intent = self.nlp_processor.classify_intent(user_input)
-                if intent == "general":
-                    response = client.chat.completions.create(
-                        model="gpt-3.5-turbo",
-                        messages=[
-                            {"role": "system", "content": "You are a helpful assistant."},
-                            {"role": "user", "content": f"Answer this general question: {user_input}"}
-                        ],
-                        max_tokens=100
-                    )
-                    return jsonify({"message": response.choices[0].message.content.strip(), "follow_up": "", "user_input": user_input})
+                if self.nlp.classify_intent(user_input) == "general":
+                    return self._reply(self.nlp.answer_general_question(user_input), user_input)
 
-                if user_session.get("evidence") and user_session.get("question_count", 0) > 0:
-                    self.session_manager.reset_session(user_id)
-                    user_session = self.session_manager.get_session(user_id)
+                # New symptoms after answering questions start a new interview;
+                # extra symptoms typed before any answers are added to the current one.
+                if user_session["question_count"] > 0:
+                    user_session = self.session_manager.reset_session(user_id)
+                    user_session.update({"age": age, "sex": sex})
 
-                symptoms = self.nlp_processor.parse_symptoms_infermedica(user_input, age, sex)
+                symptoms = self.nlp.parse_symptoms(user_input, age, sex, user_session["interview_id"])
                 if not symptoms:
-                    return jsonify({"message": "Couldn’t identify symptoms. Please describe them differently.", 
-                                   "follow_up": "", 
-                                   "error_message": "Please provide more specific symptoms or check your input.",
-                                   "user_input": user_input})
-
-                user_session["evidence"].extend(symptoms)
+                    message = "I couldn't identify any symptoms in that. Could you describe them another way?"
+                    return self._reply(message, user_input, error_message=message)
+                for symptom in symptoms:
+                    add_evidence(user_session, symptom["id"], symptom["choice_id"], source="initial")
                 user_session["question_count"] = 0
-                logger.debug(f"Appended initial evidence: {symptoms}")
-                self.session_manager._save_sessions()  # Save after updating evidence
 
-            # Step 2: Process User Answers to Follow-Up Questions
-            if answer or free_text:
-                if not user_session.get("last_question"):
-                    return jsonify({"message": "No previous question to answer. Please provide symptoms first.", "follow_up": "", "user_input": user_input})
-
+            # 2. An answer to the previous follow-up question.
+            else:
+                question = user_session.get("last_question")
+                if not question:
+                    return self._reply("Please tell me your symptoms first.", shown_input)
                 if free_text:
-                    if user_session["last_question"] and any("long" in q["name"].lower() or "duration" in q["name"].lower() for q in user_session["last_question"]):
-                        parsed_evidence = self.nlp_processor.parse_duration_answer(free_text, user_session["last_question"][0]["name"], user_session["last_question"])
-                    else:
-                        parsed_evidence = self.nlp_processor.parse_free_text_answer(free_text, user_session["last_question"], user_session["last_question"][0]["name"])
-                    
-                    if not parsed_evidence:
-                        return jsonify({"message": "Couldn’t understand your description. Please try again or select from the options.", 
-                                       "follow_up": "", 
-                                       "user_input": free_text})
-                    user_session["evidence"].extend(parsed_evidence)
-                    logger.debug(f"Appended free-text evidence: {parsed_evidence}")
-                    self.session_manager._save_sessions()  # Save after updating evidence
+                    new_evidence = self.nlp.parse_free_text_answer(free_text, question["items"])
                 else:
-                    if isinstance(answer, list):
-                        if not answer:
-                            return jsonify({"message": "No answer provided. Please select an option.", "follow_up": "", "user_input": user_input})
-                        answer_value = answer[0]
-                    else:
-                        answer_value = answer
+                    new_evidence = answer_to_evidence(answer, question)
+                if not new_evidence:
+                    return self._reply("Sorry, I didn't understand that answer. Please pick one of the options.", shown_input)
+                for item in new_evidence:
+                    add_evidence(user_session, item["id"], item["choice_id"])
+                user_session["question_count"] += 1
 
-                    logger.debug(f"Processing answer: {answer_value}")
+            # 3. The user's own readings count as evidence too.
+            for symptom_id in readings_to_evidence(user_session.get("manual_health_data", {})):
+                add_evidence(user_session, symptom_id, source="initial")
+            self.session_manager.save()
 
-                    choice_id = {"yes": "present", "no": "absent", "don't know": "unknown"}.get(answer_value.lower(), "unknown")
-                    if choice_id == "unknown" and user_session["last_question"]:
-                        item_names = [item["name"].lower() for item in user_session["last_question"]]
-                        match = process.extractOne(answer_value.lower(), item_names, score_cutoff=80)
-                        if match:
-                            selected_item = next(item for item in user_session["last_question"] if item["name"].lower() == match[0])
-                            user_session["evidence"].append({"id": selected_item["id"], "choice_id": "present"})
-                        else:
-                            return jsonify({"message": "Couldn’t understand your answer. Please select from the options or describe your symptom.", 
-                                           "follow_up": "", 
-                                           "user_input": answer_value})
-                    else:
-                        user_session["evidence"].append({"id": user_session["last_question"][0]["id"], "choice_id": choice_id})
-                    
-                    user_session["question_count"] = user_session.get("question_count", 0) + 1
-                    logger.debug(f"Updated evidence: {user_session['evidence'][-1]}, question_count: {user_session['question_count']}")
-                    self.session_manager._save_sessions()  # Save after updating evidence and question count
-
-            # Step 3: Get Diagnosis
-            # Incorporate manual health data into evidence
-            manual_health_data = user_session.get('manual_health_data', {})
-            if 'temperature' in manual_health_data:
-                temperature = manual_health_data['temperature']
-                if temperature >= 38.0:  # Fever threshold
-                    user_session["evidence"].append({"id": "s_98", "choice_id": "present"})  # Fever
-                    self.session_manager._save_sessions()  # Save after updating evidence
-            if 'blood_pressure' in manual_health_data:
-                bp = manual_health_data['blood_pressure']
-                systolic = bp['systolic']
-                diastolic = bp['diastolic']
-                if systolic >= 140 or diastolic >= 90:  # Hypertension threshold
-                    user_session["evidence"].append({"id": "s_99", "choice_id": "present"})  # High blood pressure
-                    self.session_manager._save_sessions()  # Save after updating evidence
-
-            diagnosis = self.infermedica_client.get_diagnosis(
-                evidence=user_session["evidence"],
-                age=age,
-                sex=sex,
-                interview_id=user_session["interview_id"]
-            )
+            # 4. Ask Infermedica for the next question or a result.
+            diagnosis = self.infermedica.get_diagnosis(user_session["evidence"], age, sex, user_session["interview_id"])
             if "error" in diagnosis:
-                logger.error(f"Diagnosis error payload: {json.dumps({'evidence': user_session['evidence'], 'interview_id': user_session['interview_id']})}")
-                return jsonify({"message": f"Diagnosis error: {diagnosis['error']}. Please try again or contact support.", 
-                               "follow_up": "", 
-                               "error_message": "Diagnosis failed. Please try again or contact support.",
-                               "user_input": user_input if user_input else answer})
+                return self._reply(diagnosis["error"] + " Please try again in a moment.", shown_input,
+                                   error_message=diagnosis["error"])
 
-            # Step 4: Determine Stopping Condition
             conditions = diagnosis.get("conditions", [])
-            top_condition = max(conditions, key=lambda c: c["probability"]) if conditions else {"name": "Unknown", "probability": 0}
+            top_probability = max((c["probability"] for c in conditions), default=0)
+            count = user_session["question_count"]
+            question = diagnosis.get("question")
             should_stop = (
-                user_session.get("question_count", 0) >= ChatConfig.MIN_QUESTIONS and 
-                top_condition["probability"] >= ChatConfig.PROBABILITY_THRESHOLD
-            ) or user_session.get("question_count", 0) >= ChatConfig.MAX_QUESTIONS or diagnosis.get("should_stop", False)
+                diagnosis.get("should_stop", False)
+                or count >= ChatConfig.MAX_QUESTIONS
+                or (count >= ChatConfig.MIN_QUESTIONS and top_probability >= ChatConfig.PROBABILITY_THRESHOLD)
+                or not (question and question.get("items"))
+            )
 
-            logger.debug(f"Diagnosis conditions: {conditions}, top_condition: {top_condition}, should_stop: {should_stop}, question_count: {user_session.get('question_count', 0)}")
-
-            # Step 5: Get Triage if Stopping
-            triage_data = self.infermedica_client.get_triage(user_session["evidence"], age=age, sex=sex) if should_stop else {"triage_level": "unknown", "message": "We are still assessing your condition."}
-
-            # Step 6: Handle Follow-Up Questions
-            if "question" in diagnosis and diagnosis["question"].get("items") and not should_stop:
-                user_session["last_question"] = diagnosis["question"]["items"]
-                question_type = diagnosis["question"]["type"]
-                question_text = diagnosis["question"]["text"]
-                items = diagnosis["question"]["items"]
-
-                is_binary_question = self.infermedica_client.is_yes_no_question(question_text)
-                if is_binary_question:
-                    options = ["Yes", "No", "Don't know"]
-                    ui_hint = "dropdown"
-                elif question_type in ["single", "group_single"]:
-                    options = [item["name"] for item in items]
-                    ui_hint = "dropdown"
-                elif question_type == "group_multiple":
-                    options = [item["name"] for item in items]
-                    ui_hint = "checkboxes"
-                else:
-                    options = []
-                    ui_hint = "text"
-
-                follow_up = {
-                    "text": question_text,
-                    "type": question_type,
-                    "options": options,
-                    "ui_hint": ui_hint,
-                    "is_binary": is_binary_question
-                }
-                logger.debug(f"Follow-up question: {follow_up}")
-                self.session_manager._save_sessions()  # Save after setting last_question
-            else:
-                user_session["last_question"] = None
-                follow_up = "This is my final assessment based on your symptoms."
+            # 5. Either ask the next question, or finish with a triage level.
+            triage_level = None
+            if should_stop:
+                triage_level = self.infermedica.get_triage(user_session["evidence"], age, sex, user_session["interview_id"])
+                follow_up = ChatConfig.FINAL_MESSAGE
                 self.session_manager.reset_session(user_id)
-                logger.debug(f"Triaging complete, resetting session for user_id: {user_id}")
-
-            # Step 7: Format the Response
-            response_text = self.infermedica_client.format_response(conditions, triage_data, is_final=should_stop)
-
-            # Step 8: Integrate Fitbit Data (only for Fitbit users)
-            smartwatch_data = None
-            if 'fitbit_user' in session and session.get('access_token'):
-                self.fitbit_client.set_access_token(session.get('access_token'))
-                self.fitbit_client.set_refresh_token(session.get('refresh_token'))
-                smartwatch_data = self.fitbit_client.get_basic_fitbit_data()
             else:
-                smartwatch_data = {
-                    "sp02": "N/A",
-                    "heart_rate": "N/A"
-                }
+                user_session["last_question"] = {"type": question["type"], "items": question["items"]}
+                follow_up = build_follow_up(question)
+                self.session_manager.save()
 
-            logger.debug(f"Returning response: message={response_text}, follow_up={follow_up}, smartwatch_data={smartwatch_data}")
+            return self._reply(
+                self.infermedica.format_response(conditions, triage_level, is_final=should_stop),
+                shown_input,
+                follow_up=follow_up,
+                triage_level=triage_level,
+                is_emergency=triage_level in ChatConfig.EMERGENCY_LEVELS,
+                smartwatch_data=self._smartwatch_data(),
+            )
+        except Exception:
+            logger.exception("Unexpected error in chat_post")
+            message = "Something went wrong on our side. Please try again."
+            return self._reply(message, shown_input, status=500, error_message=message)
 
-            return jsonify({
-                "message": response_text,
-                "follow_up": follow_up,
-                "smartwatch_data": smartwatch_data,
-                "error_message": "An unexpected error occurred." if "error" in diagnosis else None,
-                "user_input": user_input if user_input else (answer if answer else free_text)
-            })
-        except Exception as e:
-            logger.error(f"Error in chat_post: {str(e)}", exc_info=True)
-            return jsonify({
-                "message": "An unexpected error occurred. Please try again.",
-                "follow_up": "",
-                "error_message": str(e),
-                "user_input": user_input if 'user_input' in locals() else (answer if 'answer' in locals() else free_text if 'free_text' in locals() else "")
-            }), 500
-        
     def reset(self):
-        try:
-            data = request.get_json()
-            user_id = data.get('user_id', 'default')
-            self.session_manager.reset_session(user_id)
-            return jsonify({"message": "Session reset successfully. Start a new diagnosis by entering your symptoms.", "user_input": None})
-        except Exception as e:
-            logger.error(f"Error in reset: {str(e)}", exc_info=True)
-            return jsonify({"message": "Error resetting session.", "error_message": str(e)}), 500
+        self.session_manager.reset_session(current_user_id())
+        return jsonify({"message": "Starting fresh. Tell me about your symptoms."})
 
     def get_symptoms(self):
-        try:
-            with open(ChatConfig.CACHE_FILE, 'r') as f:
-                symptoms = json.load(f)
-            return jsonify({"symptoms": [symptom[0] for symptom in symptoms]})
-        except FileNotFoundError:
-            return jsonify({"symptoms": []}), 404
-        except Exception as e:
-            logger.error(f"Error in get_symptoms: {str(e)}", exc_info=True)
-            return jsonify({"error": "Failed to retrieve symptoms."}), 500
-
-    def feedback(self):
-        try:
-            data = request.get_json()
-            user_id = data.get('user_id', 'default')
-            feedback_response = data.get('feedback')
-            if not user_id or not feedback_response:
-                return jsonify({"message": "User ID and feedback are required"}), 400
-
-            logger.info(f"Feedback from user {user_id}: {feedback_response}")
-            return jsonify({"message": "Thank you for your feedback!"})
-        except Exception as e:
-            logger.error(f"Error in feedback: {str(e)}", exc_info=True)
-            return jsonify({"message": "Error submitting feedback.", "error_message": str(e)}), 500
-
-    def debug_token(self):
-        try:
-            logger.debug(f"Current session contents: {dict(session)}")
-            if 'access_token' in session:
-                return jsonify({"access_token": session['access_token']})
-            return jsonify({"error": "No access token found"}), 400
-        except Exception as e:
-            logger.error(f"Error in debug_token: {str(e)}", exc_info=True)
-            return jsonify({"error": "Failed to retrieve token."}), 500
+        return jsonify({"symptoms": sorted(self.nlp.symptom_map.keys())})

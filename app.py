@@ -1,182 +1,183 @@
 import logging
-from flask import Flask, render_template, session, redirect, url_for, request, jsonify, make_response
+from datetime import timedelta
+
+from cachelib.file import FileSystemCache
 from decouple import config
-from dotenv import load_dotenv
-from chatbot.routes import ChatRoutes
-from fitbit.fitbit import FitbitClient
-from chatbot.session_manager import SessionManager
-from chatbot.infermedica import InfermedicaClient
-from chatbot.nlp import NLPProcessor
-from utils.helpers import load_cached_symptoms
+from flask import Flask, jsonify, render_template, request, session
+from flask_session import Session
+
 from auth.auth import AuthManager
-from openai import OpenAI
-import httpx
+from chatbot.config import ChatConfig
+from chatbot.infermedica import InfermedicaClient
+from chatbot.llm import LLMClient
+from chatbot.nlp import NLPProcessor
+from chatbot.routes import ChatRoutes
+from chatbot.session_manager import SessionManager
+from fitbit.fitbit import FitbitClient, empty_all_data
+from utils.helpers import current_user_id, load_cached_symptoms, login_required
 
-# Load environment-specific .env file
-load_dotenv()  # Load .env file
-
-app = Flask(__name__)
-app.secret_key = config("FLASK_SECRET_KEY")
-app.config['SESSION_TYPE'] = 'filesystem'
-
-# Configure logging
-logging.basicConfig(level=logging.DEBUG)
+logging.basicConfig(
+    level=config("LOG_LEVEL", default="INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 logger = logging.getLogger(__name__)
 
-# Log the environment for debugging
-logger.debug(f"Environment: {config('ENVIRONMENT', default='development')}")
 
-# Load cached symptoms
-symptom_map = load_cached_symptoms()
+class ReadingError(ValueError):
+    pass
 
-# Initialize components
-session_manager = SessionManager()
-infermedica_client = InfermedicaClient()
-nlp_processor = NLPProcessor()
-nlp_processor.load_symptom_map(symptom_map)
-fitbit_client = FitbitClient()
 
-# Initialize OpenAI client
-http_client = httpx.Client()
-openai_client = OpenAI(api_key=config("OPENAI_API_KEY"), http_client=http_client)
+def parse_readings(data):
+    """Validates the temperature and blood pressure a user typed in."""
+    readings = {}
+    try:
+        if data.get("temperature") not in (None, ""):
+            readings["temperature"] = float(data["temperature"])
+        systolic, diastolic = data.get("blood_pressure_systolic"), data.get("blood_pressure_diastolic")
+        if systolic not in (None, "") or diastolic not in (None, ""):
+            readings["blood_pressure"] = {"systolic": int(systolic), "diastolic": int(diastolic)}
+    except (TypeError, ValueError):
+        raise ReadingError("Please enter numbers only, and both blood pressure values.")
 
-# Setup authentication routes using AuthManager
-auth_manager = AuthManager(app)
+    if "temperature" in readings and not 30 <= readings["temperature"] <= 45:
+        raise ReadingError("Temperature must be between 30°C and 45°C.")
+    bp = readings.get("blood_pressure")
+    if bp and not (50 <= bp["systolic"] <= 300 and 30 <= bp["diastolic"] <= 200 and bp["systolic"] > bp["diastolic"]):
+        raise ReadingError("Please check your blood pressure reading.")
+    return readings
 
-# Setup chat routes
-chat_routes = ChatRoutes(app, session_manager, infermedica_client, nlp_processor, fitbit_client, symptom_map)
 
-@app.route('/')
-def index():
-    return render_template('index.html')
+def create_app(overrides=None):
+    app = Flask(__name__)
+    production = config("ENVIRONMENT", default="development").lower() == "production"
 
-@app.route('/health_data', methods=['GET'])
-def health_data_get():
-    if 'auth0_user' not in session and 'fitbit_user' not in session:
-        return redirect(url_for('index'))
-    return render_template('health_data.html', user_id=session.get('user_id', 'default'))
+    app.config.update(
+        SECRET_KEY=config("FLASK_SECRET_KEY"),
+        # Sessions are stored on the server, so Fitbit tokens never reach the browser.
+        SESSION_TYPE="cachelib",
+        SESSION_CACHELIB=FileSystemCache(config("SESSION_DIR", default="flask_session"), threshold=1000),
+        SESSION_PERMANENT=True,
+        PERMANENT_SESSION_LIFETIME=timedelta(days=7),
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=production,
+    )
+    app.config.update(overrides or {})
+    Session(app)
 
-@app.route('/health_data', methods=['POST'])
-def health_data_post():
-    data = request.get_json()
-    user_id = data.get('user_id', 'default')
-    temperature = data.get('temperature')
-    blood_pressure_systolic = data.get('blood_pressure_systolic')
-    blood_pressure_diastolic = data.get('blood_pressure_diastolic')
+    session_manager = SessionManager(config("SESSIONS_FILE", default="sessions.json"))
+    llm_client = LLMClient()
+    infermedica_client = InfermedicaClient()
+    nlp_processor = NLPProcessor(infermedica_client, llm_client, load_cached_symptoms())
+    fitbit_client = FitbitClient()
 
-    # Store health data in session for use in diagnosis
-    user_session = session_manager.get_session(user_id)
-    if temperature:
-        user_session['manual_health_data'] = user_session.get('manual_health_data', {})
-        user_session['manual_health_data']['temperature'] = float(temperature)
-    if blood_pressure_systolic and blood_pressure_diastolic:
-        user_session['manual_health_data'] = user_session.get('manual_health_data', {})
-        user_session['manual_health_data']['blood_pressure'] = {
-            'systolic': int(blood_pressure_systolic),
-            'diastolic': int(blood_pressure_diastolic)
-        }
+    AuthManager(app)
+    ChatRoutes(app, session_manager, infermedica_client, nlp_processor, fitbit_client)
 
-    return jsonify({"message": "Health data submitted successfully."})
+    app.extensions["healthsync"] = {
+        "session_manager": session_manager,
+        "llm": llm_client,
+        "infermedica": infermedica_client,
+        "nlp": nlp_processor,
+        "fitbit": fitbit_client,
+    }
 
-@app.route('/edit_profile', methods=['GET'])
-def edit_profile_get():
-    if 'auth0_user' not in session and 'fitbit_user' not in session:
-        return redirect(url_for('index'))
+    @app.route("/")
+    def index():
+        return render_template("index.html")
 
-    user_id = session.get('user_id', 'default')
-    user_session = session_manager.get_session(user_id)
-    return render_template('edit_profile.html', user_id=user_id, age=user_session.get('age'), sex=user_session.get('sex'))
+    @app.route("/health_data", methods=["GET"])
+    @login_required
+    def health_data_get():
+        return render_template("health_data.html")
 
-@app.route('/edit_profile', methods=['POST'])
-def edit_profile_post():
-    data = request.get_json()
-    user_id = data.get('user_id', 'default')
-    age = int(data.get('age', 30))
-    sex = data.get('sex', 'male')
+    @app.route("/health_data", methods=["POST"])
+    @login_required
+    def health_data_post():
+        data = request.get_json(silent=True) or {}
+        try:
+            readings = parse_readings(data)
+        except ReadingError as e:
+            return jsonify({"message": str(e)}), 400
 
-    # Update session with new age and sex
-    user_session = session_manager.get_session(user_id)
-    user_session['age'] = age
-    user_session['sex'] = sex
+        if not readings:
+            return jsonify({"message": "Please enter at least one reading."}), 400
+        user_session = session_manager.get_session(current_user_id())
+        user_session.setdefault("manual_health_data", {}).update(readings)
+        session_manager.save()
+        return jsonify({"message": "Health data saved."})
 
-    return jsonify({"message": "Profile updated successfully."})
+    @app.route("/edit_profile", methods=["GET"])
+    @login_required
+    def edit_profile_get():
+        user_session = session_manager.get_session(current_user_id())
+        return render_template("edit_profile.html", age=user_session.get("age"), sex=user_session.get("sex"))
 
-@app.route('/fitbit_info')
-def fitbit_info():
-    if 'auth0_user' not in session and 'fitbit_user' not in session:
-        return redirect(url_for('index'))
+    @app.route("/edit_profile", methods=["POST"])
+    @login_required
+    def edit_profile_post():
+        data = request.get_json(silent=True) or {}
+        try:
+            age = int(data.get("age"))
+        except (TypeError, ValueError):
+            return jsonify({"message": "Please choose your age."}), 400
+        sex = str(data.get("sex", "")).lower()
+        if not ChatConfig.MIN_AGE <= age <= ChatConfig.MAX_AGE:
+            return jsonify({"message": "HealthSync is for adults aged 18 and over."}), 400
+        if sex not in ChatConfig.SEXES:
+            return jsonify({"message": "Please choose male or female."}), 400
 
-    smartwatch_data = None
-    insights = None
-    if 'fitbit_user' in session:
-        fitbit_client.set_access_token(session.get('access_token'))
-        fitbit_client.set_refresh_token(session.get('refresh_token'))
-        smartwatch_data = fitbit_client.get_basic_fitbit_data()  # Use basic data for fitbit_info page
-        if smartwatch_data and (smartwatch_data['sp02'] != 'N/A' or smartwatch_data['heart_rate'] != 'N/A'):
-            prompt = f"Analyze the following Fitbit data and provide health insights and improvement tips: SpO2: {smartwatch_data['sp02']}%, Heart Rate: {smartwatch_data['heart_rate']} bpm."
-            response = openai_client.chat.completions.create(
-                model="gpt-3.5-turbo",
-                messages=[
-                    {"role": "system", "content": "You are a health assistant providing insights based on Fitbit data."},
-                    {"role": "user", "content": prompt}
-                ],
-                max_tokens=200
-            )
-            insights = response.choices[0].message.content.strip()
+        user_session = session_manager.get_session(current_user_id())
+        user_session.update({"age": age, "sex": sex})
+        session_manager.save()
+        return jsonify({"message": "Profile updated."})
 
-    return render_template('fitbit_info.html', smartwatch_data=smartwatch_data, insights=insights)
+    @app.route("/fitbit_info")
+    @login_required
+    def fitbit_info():
+        smartwatch_data = None
+        insights = None
+        if "fitbit_user" in session:
+            smartwatch_data = fitbit_client.get_basic_fitbit_data()
+            readings = [smartwatch_data.get("sp02"), smartwatch_data.get("heart_rate")]
+            if any(isinstance(r, (int, float)) for r in readings):
+                insights = llm_client.ask(
+                    "You are a health information assistant. Give short, practical, non-diagnostic "
+                    "wellbeing tips based on wearable readings. Suggest seeing a GP for anything worrying.",
+                    f"Fitbit readings: average SpO2 {smartwatch_data['sp02']}%, "
+                    f"resting heart rate {smartwatch_data['heart_rate']} bpm.",
+                    max_tokens=400,
+                )
+        return render_template("fitbit_info.html", smartwatch_data=smartwatch_data, insights=insights)
 
-@app.route('/profile')
-def profile():
-    if 'auth0_user' not in session and 'fitbit_user' not in session:
-        return redirect(url_for('index'))
+    @app.route("/profile")
+    @login_required
+    def profile():
+        user_info = session.get("auth0_user") or session.get("fitbit_user") or {}
+        return render_template("profile.html", user_info=user_info)
 
-    user_info = session.get('auth0_user', session.get('fitbit_user', {}))
-    return render_template('profile.html', user_info=user_info)
+    @app.route("/health_dashboard")
+    @login_required
+    def health_dashboard():
+        user_session = session_manager.get_session(current_user_id())
+        if "fitbit_user" in session:
+            smartwatch_data = fitbit_client.get_all_fitbit_data()
+        else:
+            smartwatch_data = empty_all_data()
 
-@app.route('/health_dashboard')
-def health_dashboard():
-    if 'auth0_user' not in session and 'fitbit_user' not in session:
-        return redirect(url_for('index'))
+        steps = smartwatch_data.get("steps")
+        steps_progress = round(min(steps / 10000 * 100, 100), 1) if isinstance(steps, (int, float)) else 0
+        return render_template(
+            "health_dashboard.html",
+            smartwatch_data=smartwatch_data,
+            manual_health_data=user_session.get("manual_health_data", {}),
+            steps_progress=steps_progress,
+        )
 
-    user_id = session.get('user_id', 'default')
-    user_session = session_manager.get_session(user_id)
-    manual_health_data = user_session.get('manual_health_data', {})
+    return app
 
-    smartwatch_data = None
-    steps_progress = 0
-    if 'fitbit_user' in session:
-        fitbit_client.set_access_token(session.get('access_token'))
-        fitbit_client.set_refresh_token(session.get('refresh_token'))
-        smartwatch_data = fitbit_client.get_all_fitbit_data()  # Use all data for health dashboard
-        # Calculate steps progress as a percentage of 10,000 steps
-        if smartwatch_data['steps'] != 'N/A':
-            steps_progress = round((int(smartwatch_data['steps']) / 10000 * 100), 2)
-    else:
-        smartwatch_data = {
-            "sp02": "N/A",
-            "heart_rate": "N/A",
-            "heart_rate_zones": {
-                "out_of_range": {"caloriesOut": "N/A", "minutes": "N/A"},
-                "fat_burn": {"caloriesOut": "N/A", "minutes": "N/A"},
-                "cardio": {"caloriesOut": "N/A", "minutes": "N/A"},
-                "peak": {"caloriesOut": "N/A", "minutes": "N/A"}
-            },
-            "steps": "N/A",
-            "distance": "N/A",
-            "calories": "N/A",
-            "active_minutes": "N/A",
-            "floors": "N/A",
-            "sleep_duration": "N/A",
-            "sleep_stages": {"light": "N/A", "deep": "N/A", "rem": "N/A", "wake": "N/A"},
-            "weight": "N/A",
-            "bmi": "N/A",
-            "body_fat": "N/A",
-            "water": "N/A",
-            "calories_in": "N/A"
-        }
 
-    return render_template('health_dashboard.html', smartwatch_data=smartwatch_data, manual_health_data=manual_health_data, steps_progress=steps_progress)
+app = create_app()
 
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=config("FLASK_DEBUG", default=False, cast=bool))

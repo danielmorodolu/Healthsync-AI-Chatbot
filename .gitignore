@@ -1,4 +1,20 @@
+# Python
 .venv/
-.env
+venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+
+# Secrets
+.env
+
+# Runtime data: sessions hold sign-in tokens and health readings
+flask_session/
+sessions.json
+sessions.json.tmp
+
+# OS / editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

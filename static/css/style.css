@@ -627,3 +627,20 @@ body {
     font-size: 0.9em;
     margin-top: 8px;
 }
+/* Medical disclaimer under the chat input */
+.disclaimer {
+    font-size: 0.8em;
+    color: var(--secondary-color);
+    margin: 4px 0 8px;
+}
+
+/* Emergency triage results */
+.bot-message.emergency {
+    background-color: #fdecea;
+    border-left: 4px solid var(--error-color);
+    color: #8b1c1c;
+}
+
+.bot-message.error {
+    color: var(--error-color);
+}

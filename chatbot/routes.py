@@ -144,7 +144,7 @@ class ChatRoutes:
         return render_template(
             "chat.html",
             fitbit_user="fitbit_user" in session,
-            smartwatch_data=self._smartwatch_data(),
+            smartwatch_data=self._smartwatch_data() if "fitbit_user" in session else None,
             age=user_session.get("age"),
             sex=user_session.get("sex"),
             has_health_data=bool(user_session.get("manual_health_data")),
@@ -249,8 +249,14 @@ class ChatRoutes:
                 follow_up = build_follow_up(question)
                 self.session_manager.save()
 
+            if should_stop:
+                message = self.infermedica.format_response(conditions, triage_level, is_final=True)
+            elif user_input:
+                message = "Thanks. I'll ask a few questions to narrow this down."
+            else:
+                message = ""
             return self._reply(
-                self.infermedica.format_response(conditions, triage_level, is_final=should_stop),
+                message,
                 shown_input,
                 follow_up=follow_up,
                 triage_level=triage_level,

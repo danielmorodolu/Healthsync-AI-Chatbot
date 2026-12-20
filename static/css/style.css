@@ -169,7 +169,7 @@ body {
 }
 
 .user-message {
-    background-color: #17e948;
+    background-color: var(--primary-color);
     color: #fff;
     align-self: flex-end;
     text-align: right;
@@ -310,8 +310,9 @@ body {
 }
 
 .follow-up.final {
-    background-color: #d4edda;
-    color: #155724;
+    background-color: #eef1f4;
+    color: var(--secondary-color);
+    font-size: 0.9em;
 }
 
 .error-message {
@@ -643,4 +644,8 @@ body {
 
 .bot-message.error {
     color: var(--error-color);
+}
+
+.user-message .timestamp {
+    color: rgba(255, 255, 255, 0.85);
 }

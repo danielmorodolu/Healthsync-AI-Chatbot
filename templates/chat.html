@@ -12,12 +12,14 @@
         <div class="chat-header">
             <div class="header-content">
                 <img src="{{ url_for('static', filename='images/healthsync-logo.png') }}" alt="HealthSync Logo" class="logo">
-                <h1 class="header-title">HealthSync AI Chat :</h1>
+                <h1 class="header-title">HealthSync AI Chat</h1>
             </div>
+            {% if smartwatch_data %}
             <div class="fitbit-data">
                 <span>SpO2: <span class="fitbit-value">{{ smartwatch_data.sp02 }}%</span></span>
                 <span>Heart Rate: <span class="fitbit-value">{{ smartwatch_data.heart_rate }} bpm</span></span>
             </div>
+            {% endif %}
             <div class="nav-menu">
                 <button class="nav-toggle" onclick="toggleNav()">☰</button>
                 <div class="nav-dropdown" id="navDropdown">
@@ -70,7 +72,9 @@
         }
 
         function formatBotText(text) {
-            return escapeHtml(text).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+            return escapeHtml(text)
+                .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+                .replace(/\n/g, '<br>');
         }
 
         function addMessage(text, sender, extraClass) {
@@ -129,6 +133,9 @@
             if (followUp.ui_hint === 'dropdown') {
                 const select = document.createElement('select');
                 select.name = 'answer';
+                const placeholder = new Option('Choose an answer', '', true, true);
+                placeholder.disabled = true;
+                select.add(placeholder);
                 followUp.options.forEach(option => select.add(new Option(option, option)));
                 followUpDiv.appendChild(select);
                 getAnswer = () => ({ answer: select.value });
@@ -163,6 +170,7 @@
                     ? (payload.answer.length ? payload.answer.join(', ') : 'None of these')
                     : payload.answer);
                 if (payload.free_text !== undefined && !payload.free_text.trim()) return;
+                if (payload.answer === '') return;
                 followUpDiv.remove();
                 addMessage(shown, 'user');
                 sendToBot(payload);

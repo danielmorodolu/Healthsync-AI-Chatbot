@@ -92,21 +92,19 @@ class InfermedicaClient:
 
     @staticmethod
     def format_response(conditions, triage_level=None, is_final=False):
-        """Builds the bot's reply from the conditions and (when final) the triage level."""
-        if not conditions:
-            text = "I couldn't narrow it down to a specific condition yet."
-        else:
+        """Builds the bot's final reply: what to do first, then the likely conditions."""
+        if not is_final:
+            return ""
+        text = f"**What to do next:** {InfermedicaClient.triage_message(triage_level)}"
+        if conditions:
             conditions = sorted(conditions, key=lambda c: c["probability"], reverse=True)
             top = conditions[0]
             close = [
                 c for c in conditions[1:3]
                 if top["probability"] - c["probability"] <= ChatConfig.PROBABILITY_DIFF_THRESHOLD
             ]
-            text = f"The most likely condition is **{top['name']}** ({top['probability'] * 100:.0f}% likely)."
+            text += f"\n\nThe most likely cause is **{top['name']}** ({top['probability'] * 100:.0f}% likely)."
             if close:
                 others = ", ".join(f"{c['name']} ({c['probability'] * 100:.0f}%)" for c in close)
                 text += f" Other possibilities: {others}."
-
-        if is_final:
-            text += f" **What to do next:** {InfermedicaClient.triage_message(triage_level)} {ChatConfig.DISCLAIMER}"
-        return text
+        return text + f"\n\n{ChatConfig.DISCLAIMER}"

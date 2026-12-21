@@ -11,6 +11,7 @@ os.environ.update({
     "INFERMEDICA_APP_KEY": "test-key",
     "FITBIT_CLIENT_ID": "fitbit-id",
     "FITBIT_CLIENT_SECRET": "fitbit-secret",
+    "FITBIT_ENABLED": "true",
     "AUTH0_DOMAIN": "example.eu.auth0.com",
     "AUTH0_CLIENT_ID": "auth0-id",
     "AUTH0_CLIENT_SECRET": "auth0-secret",

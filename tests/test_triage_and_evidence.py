@@ -31,8 +31,17 @@ def test_close_alternative_conditions_are_listed():
         {"name": "Tension headache", "probability": 0.35},
         {"name": "Sinusitis", "probability": 0.10},
     ]
-    text = InfermedicaClient.format_response(conditions)
+    text = InfermedicaClient.format_response(conditions, "consultation", is_final=True)
     assert "Migraine" in text and "Tension headache" in text and "Sinusitis" not in text
+
+
+def test_what_to_do_comes_before_the_condition_names():
+    text = InfermedicaClient.format_response([{"name": "Heart attack", "probability": 0.7}], "emergency_ambulance", is_final=True)
+    assert text.index("Call 999") < text.index("Heart attack")
+
+
+def test_no_condition_guesses_mid_interview():
+    assert InfermedicaClient.format_response([{"name": "Flu", "probability": 0.3}]) == ""
 
 
 def test_evidence_ids_match_infermedica_symptom_names():

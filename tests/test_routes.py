@@ -90,6 +90,7 @@ def test_full_interview_ends_with_emergency_triage(client, http, services):
 
     first = client.post("/chat", json={"input": "crushing chest pain", "age": 55, "sex": "male"}).get_json()
     assert first["follow_up"]["options"] == ["Yes", "No", "Don't know"]
+    assert "Common cold" not in first["message"]
     assert first["triage_level"] is None
 
     final = client.post("/chat", json={"answer": "Yes", "age": 55, "sex": "male"}).get_json()

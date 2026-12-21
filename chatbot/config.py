@@ -20,7 +20,7 @@ class ChatConfig:
     # so the model is a setting rather than hard-coded.
     OPENAI_MODEL = config("OPENAI_MODEL", default="gpt-5.6-terra")
 
-    FINAL_MESSAGE = "This is my final assessment based on your symptoms."
+    FINAL_MESSAGE = "Assessment complete. Press Start New Diagnosis to check something else."
     DISCLAIMER = "This is not a medical diagnosis. If you are worried, contact NHS 111 or your GP."
 
     # Infermedica returns one of these five levels from /triage.

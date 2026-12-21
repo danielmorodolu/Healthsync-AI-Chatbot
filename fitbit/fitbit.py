@@ -50,14 +50,18 @@ def empty_all_data():
 class FitbitClient:
     """Fitbit Web API client.
 
+    Note: Google switched off the Fitbit Web API on 2 November 2026 in favour
+    of the Google Health API, so these calls no longer return data. The code
+    is kept as a record of the original project.
+
     The access and refresh tokens live in the signed-in user's Flask session,
     so one client instance can safely serve every user. Refreshed tokens are
     written back to the session (Fitbit refresh tokens can only be used once).
     """
 
     def __init__(self):
-        self.client_id = config("FITBIT_CLIENT_ID")
-        self.client_secret = config("FITBIT_CLIENT_SECRET")
+        self.client_id = config("FITBIT_CLIENT_ID", default="")
+        self.client_secret = config("FITBIT_CLIENT_SECRET", default="")
 
     # Tokens
 

@@ -105,3 +105,30 @@ def test_dashboard_works_for_fitbit_user(client, http):
     assert response.status_code == 200
     page = response.get_data(as_text=True)
     assert "12000" in page and "100" in page
+
+
+def test_fitbit_sign_in_is_off_by_default(http, tmp_path, monkeypatch):
+    monkeypatch.delenv("FITBIT_ENABLED")
+    monkeypatch.setenv("SESSIONS_FILE", str(tmp_path / "s.json"))
+    monkeypatch.setenv("SESSION_DIR", str(tmp_path / "fs"))
+    from app import create_app
+    client = create_app({"TESTING": True}).test_client()
+    response = client.get("/fitbit/login")
+    assert response.status_code == 302 and response.headers["Location"].endswith("/")
+    assert client.get("/callback?code=x&state=y").status_code == 302
+    assert http.calls == []
+
+
+def test_fitbit_button_is_greyed_out_when_off(http, tmp_path, monkeypatch):
+    monkeypatch.delenv("FITBIT_ENABLED")
+    monkeypatch.setenv("SESSIONS_FILE", str(tmp_path / "s.json"))
+    monkeypatch.setenv("SESSION_DIR", str(tmp_path / "fs"))
+    from app import create_app
+    page = create_app({"TESTING": True}).test_client().get("/").get_data(as_text=True)
+    assert "Login with Fitbit" in page and "disabled" in page
+    assert "/fitbit/login" not in page
+    assert "/auth0/login" in page
+
+
+def test_fitbit_button_works_when_switched_on(client):
+    assert "/fitbit/login" in client.get("/").get_data(as_text=True)

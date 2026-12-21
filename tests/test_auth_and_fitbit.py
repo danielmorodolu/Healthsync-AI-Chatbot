@@ -105,3 +105,21 @@ def test_dashboard_works_for_fitbit_user(client, http):
     assert response.status_code == 200
     page = response.get_data(as_text=True)
     assert "12000" in page and "100" in page
+
+
+def test_fitbit_sign_in_is_off_by_default(http, tmp_path, monkeypatch):
+    monkeypatch.delenv("FITBIT_ENABLED")
+    monkeypatch.setenv("SESSIONS_FILE", str(tmp_path / "s.json"))
+    monkeypatch.setenv("SESSION_DIR", str(tmp_path / "fs"))
+    from app import create_app
+    client = create_app({"TESTING": True}).test_client()
+    response = client.get("/fitbit/login")
+    assert response.status_code == 302 and response.headers["Location"].endswith("/")
+    assert client.get("/callback?code=x&state=y").status_code == 302
+    assert http.calls == []
+
+
+def test_sign_in_page_has_no_fitbit_button(client):
+    page = client.get("/").get_data(as_text=True)
+    assert "/fitbit/login" not in page
+    assert "/auth0/login" in page

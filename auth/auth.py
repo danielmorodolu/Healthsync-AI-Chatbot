@@ -26,8 +26,10 @@ class AuthManager:
         self.auth0_domain = config("AUTH0_DOMAIN")
         self.auth0_client_id = config("AUTH0_CLIENT_ID")
         self.auth0_client_secret = config("AUTH0_CLIENT_SECRET")
-        self.fitbit_client_id = config("FITBIT_CLIENT_ID")
-        self.fitbit_client_secret = config("FITBIT_CLIENT_SECRET")
+        # Optional: Google switched off the Fitbit Web API in November 2026.
+        self.fitbit_client_id = config("FITBIT_CLIENT_ID", default="")
+        self.fitbit_client_secret = config("FITBIT_CLIENT_SECRET", default="")
+        self.fitbit_enabled = config("FITBIT_ENABLED", default=False, cast=bool) and bool(self.fitbit_client_id)
         self.fitbit_auth_url = "https://www.fitbit.com/oauth2/authorize"
         self.fitbit_token_url = "https://api.fitbit.com/oauth2/token"
 
@@ -129,6 +131,8 @@ class AuthManager:
     # Fitbit
 
     def fitbit_login(self):
+        if not self.fitbit_enabled:
+            return redirect(url_for("index"))
         code_verifier, code_challenge, state = self.generate_pkce_values()
         session["code_verifier"] = code_verifier
         session["oauth_state"] = state
@@ -144,6 +148,8 @@ class AuthManager:
         return redirect(f"{self.fitbit_auth_url}?{urlencode(params)}")
 
     def callback(self):
+        if not self.fitbit_enabled:
+            return redirect(url_for("index"))
         code = request.args.get("code")
         code_verifier = session.pop("code_verifier", None)
         if not code or not code_verifier or not self._state_matches():

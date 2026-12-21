@@ -13,7 +13,7 @@ Built as my final-year Computer Science project at Teesside University (2025).
 - **Manual readings.** Temperature and blood pressure entered by the user become interview evidence (for example, 38.6 °C adds "fever, 38–40 °C").
 - **Fallbacks for vague input.** If Infermedica can't parse a message, an OpenAI model suggests likely symptom terms. These are matched against Infermedica's `/search` endpoint and a cached list of 1,700+ symptom names.
 - **Sign-in with Auth0.**
-- **Fitbit integration (retired).** The project originally let users sign in with Fitbit (OAuth 2.0 with PKCE) and showed heart rate, SpO2, activity, sleep and weight. Google switched off the Fitbit Web API in November 2026 and replaced it with the Google Health API, so this feature is now disabled. The code is still in `fitbit/` and `auth/`, and its tests still run.
+- **Fitbit integration (proof of concept, no longer available).** Users could sign in with Fitbit (OAuth 2.0 with PKCE). The chat showed resting heart rate and SpO2, and a dashboard showed activity, sleep, heart-rate zones, weight and water. Google switched off the Fitbit Web API in November 2026 and replaced it with the Google Health API, so this can no longer connect to real Fitbit accounts. The code, sign-in flow and tests are kept as a proof of concept, and the button on the sign-in page is greyed out.
 
 ## How it works
 
@@ -21,7 +21,7 @@ Built as my final-year Computer Science project at Teesside University (2025).
 Browser ──► Flask routes ──► NLP layer ──► Infermedica /parse, /search
                 │                 └──────► OpenAI (fallback only)
                 ├──► Interview loop ──► Infermedica /diagnosis ──► /triage
-                ├──► Fitbit client (retired, see above)
+                ├──► Fitbit client (proof of concept, see above)
                 └──► Per-user session store (server side)
 ```
 
@@ -30,7 +30,7 @@ Browser ──► Flask routes ──► NLP layer ──► Infermedica /parse,
 | `app.py` | App setup, page routes, health data and profile endpoints |
 | `chatbot/` | Interview logic (`routes.py`), Infermedica client, NLP fallbacks, OpenAI wrapper, session store, settings |
 | `auth/` | Fitbit and Auth0 sign-in, `login_required` |
-| `fitbit/` | Fitbit Web API client |
+| `fitbit/` | Fitbit Web API client (proof of concept) |
 | `utils/` | Symptom list loading |
 | `templates/`, `static/` | Pages, styles and front-end scripts |
 | `tests/` | Pytest suite. All external APIs are mocked, so no keys are needed |
@@ -60,7 +60,7 @@ All settings come from environment variables (or a `.env` file). `.env.example` 
 |---|---|---|
 | `FLASK_SECRET_KEY` | Yes | Signs the session cookie. Use a long random string |
 | `INFERMEDICA_APP_ID`, `INFERMEDICA_APP_KEY` | Yes | Infermedica API |
-| `FITBIT_CLIENT_ID`, `FITBIT_CLIENT_SECRET`, `FITBIT_ENABLED` | No | Retired. Fitbit sign-in stays off unless `FITBIT_ENABLED=true` |
+| `FITBIT_CLIENT_ID`, `FITBIT_CLIENT_SECRET`, `FITBIT_ENABLED` | No | Fitbit proof of concept. Sign-in stays off unless `FITBIT_ENABLED=true` |
 | `AUTH0_DOMAIN`, `AUTH0_CLIENT_ID`, `AUTH0_CLIENT_SECRET` | Yes | Auth0 sign-in |
 | `OPENAI_API_KEY` | No | Turns on the OpenAI fallback for vague symptoms. The app still works without it |
 | `OPENAI_MODEL` | No | Defaults to `gpt-5.6-terra` |

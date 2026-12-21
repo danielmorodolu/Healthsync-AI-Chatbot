@@ -71,7 +71,7 @@ def create_app(overrides=None):
     nlp_processor = NLPProcessor(infermedica_client, llm_client, load_cached_symptoms())
     fitbit_client = FitbitClient()
 
-    AuthManager(app)
+    auth_manager = AuthManager(app)
     ChatRoutes(app, session_manager, infermedica_client, nlp_processor, fitbit_client)
 
     app.extensions["healthsync"] = {
@@ -84,7 +84,7 @@ def create_app(overrides=None):
 
     @app.route("/")
     def index():
-        return render_template("index.html")
+        return render_template("index.html", fitbit_enabled=auth_manager.fitbit_enabled)
 
     @app.route("/health_data", methods=["GET"])
     @login_required

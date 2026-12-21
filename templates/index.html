@@ -47,8 +47,13 @@
             background-color: #00B0B9;
             color: white;
         }
-        .fitbit-btn:hover {
+        .fitbit-btn:hover:enabled {
             background-color: #0097A3;
+        }
+        .fitbit-btn:disabled {
+            background-color: #c9d6d8;
+            color: #6b7a7c;
+            cursor: not-allowed;
         }
         .auth0-btn {
             background-color: #EB5424;
@@ -74,8 +79,13 @@
         <img src="{{ url_for('static', filename='images/healthsync-logo.png') }}" alt="HealthSync AI Logo" class="logo">
         <h1>Welcome to HealthSync AI</h1>
         <p>Your personal health assistant</p>
+        {% if fitbit_enabled %}
+        <button class="fitbit-btn" onclick="window.location.href='/fitbit/login'">Login with Fitbit</button>
+        {% else %}
+        <button class="fitbit-btn" disabled title="No longer available">Login with Fitbit</button>
+        <p class="note">Fitbit sign-in is a proof of concept and no longer available: Google switched off the Fitbit Web API in November 2026.</p>
+        {% endif %}
         <button class="auth0-btn" onclick="window.location.href='/auth0/login'">Sign Up / Sign In</button>
-        <p class="note">Fitbit sign-in was retired when Google switched off the Fitbit Web API in November 2026.</p>
         <p class="note">HealthSync is a student project, not a medical device. In an emergency, call 999.</p>
     </div>
 </body>

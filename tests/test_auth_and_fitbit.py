@@ -119,7 +119,16 @@ def test_fitbit_sign_in_is_off_by_default(http, tmp_path, monkeypatch):
     assert http.calls == []
 
 
-def test_sign_in_page_has_no_fitbit_button(client):
-    page = client.get("/").get_data(as_text=True)
+def test_fitbit_button_is_greyed_out_when_off(http, tmp_path, monkeypatch):
+    monkeypatch.delenv("FITBIT_ENABLED")
+    monkeypatch.setenv("SESSIONS_FILE", str(tmp_path / "s.json"))
+    monkeypatch.setenv("SESSION_DIR", str(tmp_path / "fs"))
+    from app import create_app
+    page = create_app({"TESTING": True}).test_client().get("/").get_data(as_text=True)
+    assert "Login with Fitbit" in page and "disabled" in page
     assert "/fitbit/login" not in page
     assert "/auth0/login" in page
+
+
+def test_fitbit_button_works_when_switched_on(client):
+    assert "/fitbit/login" in client.get("/").get_data(as_text=True)

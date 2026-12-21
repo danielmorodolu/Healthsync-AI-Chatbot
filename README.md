@@ -15,6 +15,22 @@ Built as my final-year Computer Science project at Teesside University (2025).
 - **Sign-in with Auth0.**
 - **Fitbit integration (proof of concept, no longer available).** Users could sign in with Fitbit (OAuth 2.0 with PKCE). The chat showed resting heart rate and SpO2, and a dashboard showed activity, sleep, heart-rate zones, weight and water. Google switched off the Fitbit Web API in November 2026 and replaced it with the Google Health API, so this can no longer connect to real Fitbit accounts. The code, sign-in flow and tests are kept as a proof of concept, and the button on the sign-in page is greyed out.
 
+## Screenshots
+
+Taken from the app running locally with **sample data**. The Fitbit screens can't be reproduced live any more, because the Fitbit Web API has been switched off.
+
+| Symptom interview | Emergency result |
+|---|---|
+| ![Chat asking a follow-up question](docs/screenshots/chat-question.png) | ![Emergency triage shown in red, leading with "Call 999"](docs/screenshots/chat-emergency.png) |
+
+| Smartwatch readings in the chat (Fitbit) | Health dashboard (Fitbit) |
+|---|---|
+| ![Chat header showing SpO2 and resting heart rate](docs/screenshots/chat-watch-readings.png) | ![Dashboard with heart-rate zones, steps and distance](docs/screenshots/health-dashboard.png) |
+
+| AI insights from watch data (Fitbit) | On a phone |
+|---|---|
+| ![Insights page turning SpO2 and heart rate into tips](docs/screenshots/fitbit-insights.png) | ![Emergency result on a phone](docs/screenshots/phone-emergency.png) |
+
 ## How it works
 
 ```
